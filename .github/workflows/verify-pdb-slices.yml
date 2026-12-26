@@ -1,0 +1,77 @@
+name: Verify BioPandas merged PDB reader
+on:
+  push:
+    branches: ['verify/pdb-slices-78bd7f5']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.7','3.8','3.9','3.10','3.11','3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: BioPandas/biopandas
+          ref: 78bd7f5b2274fbac58f6b95a6041abfadd17e1d6
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify GitHub merge and parents
+        run: |
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 78bd7f5b2274fbac58f6b95a6041abfadd17e1d6
+          test "$(git rev-parse HEAD^1)" = 7fbd37d84f18905237606b669c1476c50829dba6
+          test "$(git rev-parse HEAD^2)" = 1038e800c4a8b1882e84ed0dfa932843dbc0f04d
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies
+        run: |
+          python -m pip install -e . scipy pytest importlib_resources
+          python -c 'import sys, numpy, pandas; print("ENV",sys.version.split()[0],numpy.__version__,pandas.__version__)'
+      - name: Compare parsed records and line positions with main
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import sys, gc, statistics, subprocess, time
+          import pandas as pd
+          import biopandas.pdb.pandas_pdb as mod
+          src = 'biopandas/pdb/pandas_pdb.py'
+          assert Path(mod.__file__).resolve() == Path(src).resolve()
+          assert Path(src).read_bytes()==subprocess.check_output(['git','show','HEAD:'+src])
+          old = vars(mod).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+src]),'main/pandas_pdb.py','exec'),old)
+          readers=[old['PandasPdb'],mod.PandasPdb]
+          root=Path('tests/pdb/data')
+          paths=sorted(root.glob('*.pdb')) + sorted(root.glob('*.pdb.gz'))
+          assert len(paths)==16
+          for path in paths:
+              a,b=(r().read_pdb(str(path)) for r in readers)
+              assert (a.pdb_text,a.header,a.code,a.pdb_path)==(b.pdb_text,b.header,b.code,b.pdb_path)
+              assert list(a.df)==list(b.df)
+              for key in a.df:
+                  pd.testing.assert_frame_equal(a.df[key],b.df[key],check_exact=True,check_dtype=True)
+          print('CONTROL',len(paths),'inputs match for all frames, dtypes, indices, text and metadata')
+          if sys.version_info[:2] in [(3,11),(3,13)]:
+              for path in paths:
+                  for r in readers:
+                      r().read_pdb(str(path))
+                  times=[[],[]]
+                  for n in range(10):
+                      for i in (n%2,1-n%2):
+                          gc.collect()
+                          begin=time.perf_counter_ns()
+                          result=readers[i]().read_pdb(str(path))
+                          times[i].append((time.perf_counter_ns()-begin)/1e6)
+                          del result
+                  before,after=map(statistics.median,times)
+                  print('RESULT',path.name,'ms',round(before,4),round(after,4),'speedup',round(before/after,4))
+          PY
+      - name: Run the complete Python test suite
+        if: always()
+        run: python -m pytest -q --tb=short
