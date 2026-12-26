@@ -52,12 +52,17 @@ jobs:
           assert len(paths)==16
           for path in paths:
               a,b=(r().read_pdb(str(path)) for r in readers)
-              assert (a.pdb_text,a.header,a.code,a.pdb_path)==(b.pdb_text,b.header,b.code,b.pdb_path)
+              assert (a.pdb_text,a.code,a.pdb_path)==(b.pdb_text,b.code,b.pdb_path)
+              assert type(a.header) is type(b.header)
+              if isinstance(a.header,pd.DataFrame):
+                  pd.testing.assert_frame_equal(a.header,b.header,check_exact=True,check_dtype=True)
+              else:
+                  assert a.header==b.header
               assert list(a.df)==list(b.df)
               for key in a.df:
                   pd.testing.assert_frame_equal(a.df[key],b.df[key],check_exact=True,check_dtype=True)
           print('CONTROL',len(paths),'inputs match for all frames, dtypes, indices, text and metadata')
-          if sys.version_info[:2] in [(3,11),(3,13)]:
+          if sys.version_info[:2] in [(3,10),(3,13)]:
               for path in paths:
                   for r in readers:
                       r().read_pdb(str(path))
