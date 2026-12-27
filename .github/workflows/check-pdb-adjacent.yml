@@ -1,0 +1,107 @@
+name: Check PDB field slices with adjacent reader and writer changes
+on:
+  push:
+    branches: ['verify/pdb-adjacent-1038e80']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: '186'
+            sha: f931572d49297ff72278cc51ddeff3b2665a5220
+          - pr: '189'
+            sha: e329deb8aea9a76e8b0a98ac05c427c67224f68f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: BioPandas/biopandas
+          ref: 78bd7f5b2274fbac58f6b95a6041abfadd17e1d6
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Combine only the inspected commits on the runner
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 78bd7f5b2274fbac58f6b95a6041abfadd17e1d6
+          test "$(git rev-parse HEAD^1)" = 7fbd37d84f18905237606b669c1476c50829dba6
+          test "$(git rev-parse HEAD^2)" = 1038e800c4a8b1882e84ed0dfa932843dbc0f04d
+          git fetch --no-tags https://github.com/BioPandas/biopandas.git refs/pull/${{ matrix.pr }}/head
+          test "$(git rev-parse FETCH_HEAD)" = ${{ matrix.sha }}
+          test "$(git rev-parse FETCH_HEAD^)" = "$(git rev-parse HEAD^1)"
+          git -c user.name=integration -c user.email=integration@example.invalid merge --no-commit --no-ff FETCH_HEAD
+          git diff --cached --check
+          git diff --stat --cached ${{ matrix.sha }}
+          git diff --cached --name-only ${{ matrix.sha }} | diff -u <(printf '%s\n' biopandas/pdb/pandas_pdb.py docs/CHANGELOG.md tests/pdb/test_read_pdb.py) -
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install test dependencies
+        id: setup
+        run: python -m pip install -e . pandas==3.1.2 scipy pytest importlib_resources
+      - name: Compare each adjacent change alone with the same change plus the field slices
+        env:
+          OTHER: ${{ matrix.sha }}
+        run: |
+          python -u - <<'PY'
+          import os, sys, subprocess, warnings
+          import pandas as pd
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import biopandas.pdb.pandas_pdb as mod
+          src='biopandas/pdb/pandas_pdb.py'
+          assert Path(mod.__file__).resolve()==Path(src).resolve()
+          assert Path(src).read_bytes()==subprocess.check_output(['git','show',':'+src])
+          def load(ref):
+              ns=vars(mod).copy()
+              exec(compile(subprocess.check_output(['git','show',ref+':'+src]),ref+'/'+src,'exec'),ns)
+              return ns['PandasPdb']
+          pairs=[(load('HEAD^1'),load('HEAD')),(load(os.environ['OTHER']),mod.PandasPdb)]
+          print("CONTROL",sys.version,pd.__version__,os.environ['OTHER'])
+          def check(a,b):
+              assert (a.pdb_text,a.code,a.pdb_path)==(b.pdb_text,b.code,b.pdb_path)
+              assert list(a.df)==list(b.df)
+              for key in a.df:
+                  pd.testing.assert_frame_equal(a.df[key],b.df[key],check_exact=True,check_dtype=True)
+          def output(obj,kind,folder):
+              try:
+                  if kind=='file':
+                      path=Path(folder)/'written.pdb'
+                      obj.to_pdb(str(path))
+                      return 'ok',path.read_bytes()
+                  return 'ok',obj.to_pdb_stream(records=kind).read().encode()
+              except (KeyError,ValueError,TypeError,AttributeError) as e:
+                  return type(e).__name__,str(e)
+          files=sorted(Path('tests/pdb/data').glob('*.pdb*'))
+          files=[f for f in files if f.name.endswith(('.pdb','.pdb.gz'))]
+          assert len(files)==16
+          lines=(Path('tests/pdb/data/4eiy_anisouchunk.pdb')).read_text().splitlines()
+          data=[next(x for x in lines if x.startswith(t)) for t in ('ATOM  ','ANISOU')]
+          data.append(next(x for x in Path('tests/pdb/data/3eiy.pdb').read_text().splitlines() if x.startswith('HETATM')))
+          with TemporaryDirectory() as folder:
+              for tag,readers in zip(['main','adjacent'],pairs):
+                  for kind in ('file',('ATOM','HETATM'),('ATOM','HETATM','OTHERS')):
+                      errors={}
+                      for f in files:
+                          a,b=[r().read_pdb(str(f)) for r in readers]
+                          check(a,b)
+                          x,y=[output(o,kind,folder) for o in (a,b)]
+                          assert x==y,(tag,f,kind,x[0],y[0])
+                          if x[0]!='ok':errors[x[0]]=errors.get(x[0],0)+1
+                      print('RESULT',tag,kind,'16 exact reader matches, identical write bytes or errors',errors)
+                  count=0
+                  for width in range(6,83):
+                      for rec in data:
+                          case=['HEADER    EXAMPLE\n',data[0]+'\n','\n',rec[:width]+'\n',data[1]+'\n','END\n']
+                          with warnings.catch_warnings():
+                              warnings.simplefilter('ignore')
+                              check(*[r().read_pdb_from_list(case.copy()) for r in readers])
+                          count+=1
+                  print('CONTROL',tag,count,'truncations with interleaved records and blank lines matched')
+          PY
+      - name: Run full test suite on combined changes
+        if: always() && steps.setup.outcome == 'success'
+        run: python -m pytest -q --tb=short
